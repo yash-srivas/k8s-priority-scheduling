@@ -1,37 +1,45 @@
 # Priority-Based Pod Scheduling in Kubernetes
 
-**Problem 05 · Cloud Computing Lab Evaluation 2.** Configure multiple Kubernetes PriorityClasses, deploy workloads with different priorities and resource requests, and demonstrate how priority influences scheduling under limited resources. Show Pod scheduling order, Pending Pods, native preemption events, and the effect of different priority values.
+When a node runs out of CPU, Kubernetes does not evict Pods at random. This repo configures three PriorityClasses on a local 3-node kind cluster and runs three staged experiments against the real scheduler: normal placement across tiers, queue order when one slot frees up, and native preemption of low-priority Pods. A Flask dashboard reads live cluster state and the recorded evidence from each run.
 
-| Demonstration | Faculty requirement it proves | Source |
-| --- | --- | --- |
-| 1. Normal Placement | Valid priority classes, different priorities and requests, status and worker placement | `configs/priority-classes.yaml`, `experiments/experiment-1.yaml`, `scripts/run-experiment-1.ps1` |
-| 2A. Prepare Pending Pods | Two comparable Pods genuinely blocked by limited CPU | `configs/order-priority-classes.yaml`, `scripts/run-scheduling-order.ps1 -Stage Prepare` |
-| 2B. Release One Slot | A shared opportunity with an observed scheduling winner | `scripts/run-scheduling-order.ps1 -Stage Release` |
-| 3A–3D. Prepare, Test Equal, Trigger, Compare | Inspect each phase of a matched equal-priority and native preemption demonstration | `scripts/run-experiment-2.ps1 -Stage Prepare/Equal/Preempt/Compare` |
+Built with Yashwanth Reddy.
 
-See [Requirement Traceability](REQUIREMENT-TRACEABILITY.md) for the audit and live evidence, [Faculty Demo Guide](FACULTY-DEMO-GUIDE.md) for the presentation, and [Manual Demonstration](MANUAL-DEMONSTRATION.md) for the same experiments through PowerShell and kubectl.
+Recorded outcomes (from `results/kind/kind-kind/`, `outcome.json` per run):
 
-## Architecture
+- **Preemption (PASS, 2026-11-21):** with both workers saturated, two high-priority Pods were scheduled only after low-priority Pods were preempted on both workers; medium-priority Pods kept running; an equal-priority probe stayed Pending.
+- **Scheduling order (PASS, 2026-11-23):** a low-priority Pod created first and a high-priority Pod with identical CPU requests both sat Pending; when one slot freed, the scheduler placed the high-priority Pod.
+- **Placement (2026-11-21):** 12 Pods, 4 per tier, all Running across the two workers when capacity allowed.
 
-```text
-Browser → Flask → fixed PowerShell scripts and kubectl → Kubernetes API server
-                                                              │
-                       kind control plane: etcd, scheduler, controllers
-                                      │                    │
-                                    worker 1             worker 2
+![Dashboard](screenshots/dashboard_preview.png)
+
+## How it works
+
+```mermaid
+flowchart LR
+    B[Browser] --> F[Flask dashboard<br/>dashboard/app.py]
+    F -->|kubectl -o json| API[Kubernetes API server]
+    F -->|fixed script whitelist| PS[PowerShell scripts<br/>scripts/*.ps1]
+    PS -->|kubectl apply| API
+    API --> S[kube-scheduler]
+    S --> W1[worker 1]
+    S --> W2[worker 2]
+    PS --> R[results/kind/&lt;context&gt;/&lt;experiment&gt;/&lt;run-id&gt;/<br/>outcome.json, events, snapshots]
+    F --> R
 ```
 
-Windows 11 runs Docker Desktop with WSL 2 Linux containers. kind creates one control plane and two workers as Docker containers, using `kind-config.yaml`. Kubernetes' built-in scheduler makes the decisions. Each node has a kubelet and a container runtime. The demo Pods represent services by name and run sleeping BusyBox containers to keep real load small. Node-reported capacity can overlap because all nodes share one VM.
+- **PriorityClasses** (`configs/priority-classes.yaml`): high=100000, medium=50000, low=10000, all `preemptionPolicy: PreemptLowerPriority`, none is the global default. A second set (`configs/order-priority-classes.yaml`) uses the same values with `preemptionPolicy: Never` so the queue-order experiment measures scheduling preference without victim selection.
+- **Experiments** (`experiments/`, `scripts/run-*.ps1`): Experiment 1 places 12 Pods (4 per tier) with different CPU/memory requests. The scheduling-order experiment blocks a worker's CPU, queues two identical-request Pods at different priorities, then frees one slot. Experiment 2 saturates both workers with medium+low Pods, checks an equal-priority probe stays Pending, then submits high-priority Pods and records which low Pods the scheduler preempts.
+- **Evidence, not screenshots of claims:** each run writes `outcome.json` (PASS / INCONCLUSIVE / FAIL with the scheduler's own messages), event CSVs, admitted Pod YAML, and API snapshots under `results/kind/`. A PASS requires the scheduler events and final Pod states to agree; anything else is reported INCONCLUSIVE.
+- **Dashboard** (`dashboard/app.py`): Flask app bound to 127.0.0.1. Reads nodes, Pods, PriorityClasses, and events via `kubectl -o json`, computes requested vs allocatable CPU per node, and triggers only the whitelisted experiment scripts. No arbitrary command execution.
 
-## First-time setup
+## Setup
 
-Use Docker Desktop with WSL 2, kind, kubectl, Python 3.10+, and PowerShell. Start Docker Desktop with Linux containers. Keep its built-in Kubernetes feature disabled. [Docker WSL 2 setup](https://docs.docker.com/desktop/features/wsl/) · [Install kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) · [Install kubectl](https://kubernetes.io/docs/tasks/tools/install-kubectl-windows/)
-
-From the repository root:
+Requirements: Windows 11, Docker Desktop (WSL 2, Linux containers, built-in Kubernetes disabled), kind, kubectl, Python 3.10+, PowerShell.
 
 ```powershell
-kind get clusters
-kubectl config get-contexts
+git clone https://github.com/yash-srivas/k8s-priority-scheduling.git
+cd k8s-priority-scheduling
+
 $env:PRIORITY_KUBECTL_CONTEXT = 'kind-kind'
 $env:PRIORITY_KIND_CLUSTER = 'kind'
 
@@ -41,80 +49,50 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-environment.ps1
 ```
 
-The explicit context remains local to that shell and its child processes. Setup verifies the Docker kind endpoint and CA, compares matching nodes, and checks topology. On a fresh machine with no default cluster, omit `PRIORITY_KUBECTL_CONTEXT` and let setup create the default cluster, or first run `kind create cluster --config kind-config.yaml`. The topology is one control plane and two Ready, schedulable workers. For another authorized named lab, use its exact kind name and context in both variables. [kind multi-node config](https://kind.sigs.k8s.io/docs/user/configuration/#nodes)
+`setup.ps1` creates the kind cluster from `kind-config.yaml` (1 control-plane, 2 workers) if needed, then applies `configs/namespace.yaml` and `configs/priority-classes.yaml`. On a fresh machine with no existing cluster, clear `PRIORITY_KUBECTL_CONTEXT` first so setup creates the default cluster.
 
-## Start and stop the dashboard
-
-On a subsequent restart, keep Docker Desktop running and run only:
+Run the dashboard:
 
 ```powershell
-$env:PRIORITY_KUBECTL_CONTEXT = 'kind-kind'
-$env:PRIORITY_KIND_CLUSTER = 'kind'
 .\.venv\Scripts\python.exe .\dashboard\app.py
+# open http://127.0.0.1:5000  (set $env:PORT to change)
 ```
 
-Open **http://127.0.0.1:5000**. Press **Ctrl+C** in this shell to stop Flask. Use `$env:PORT = '5050'` before starting if port 5000 is in use. Flask exits independently of the kind cluster and any demo Pods. Stopping Docker Desktop pauses access to its clusters. Cluster deletion is a separate administrator action and is unnecessary for this lab.
-
-## Demonstrate in order
-
-1. **Normal Placement** creates 12 Pods with four at each priority. Show the assigned class name, priority value, requests, node, and status. All tiers can run when there is room. This stage establishes placement.
-2. **Purge Workloads**, then **Prepare Pending Pods**. Show the two unbound contestants and their genuine `Insufficient cpu` reasons. Open the labeled CPU breakdown on the target worker. The blocker holds CPU requests until you release it.
-3. **Release One Slot**. Low was created first. Both contestants have identical requests and a shared hostname selector. Their order-specific classes set `preemptionPolicy: Never`. Watch the actual winner and open the saved order timeline. A PASS requires high Running with a scheduler placement event while low stays Pending. Queue backoff and external changes can make a trial inconclusive.
-4. **Purge Workloads**, then run Experiment 3 one button at a time.
-   - **3A. Prepare Workloads** starts two medium and five low Pods. The saved baseline shows assignment, priority, requests and available CPU.
-   - **3B. Test Equal Priority** adds the equal-priority probe. Stop here to show its genuine Pending state, requested hostname, and Insufficient cpu warning.
-   - **3C. Trigger Preemption** clears only the unbound comparison probe, rechecks the baseline, and submits two high Pods. Kubernetes selects the victims.
-   - **3D. Compare Results** opens the saved before/after view. Point to the surviving, preempted and incoming Pods, released requests and final free CPU.
-
-Terminal equivalents:
+Or run experiments from the terminal:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-experiment-1.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\cleanup.ps1 -ExperimentName experiment-1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-scheduling-order.ps1 -Stage Prepare
-
-kubectl --context kind-kind describe pod order-low-contestant -n priority-scheduling
-kubectl --context kind-kind get pods -n priority-scheduling -o wide
-
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-scheduling-order.ps1 -Stage Release
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\cleanup.ps1 -ExperimentName scheduling-order
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-scheduling-order.ps1 -Stage Auto
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-experiment-2.ps1 -Stage Prepare
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-experiment-2.ps1 -Stage Equal
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-experiment-2.ps1 -Stage Preempt
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-experiment-2.ps1 -Stage Compare
-
-kubectl --context kind-kind get priorityclasses
-kubectl --context kind-kind describe nodes
-kubectl --context kind-kind get events -n priority-scheduling --sort-by=.metadata.creationTimestamp
-kubectl --context kind-kind get events -n priority-scheduling --field-selector reason=Preempted
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\cleanup.ps1
 ```
 
-Use `-Stage Auto` to run order preparation and release together. Live PowerShell shows commands as they run. The dashboard action console shows captured script output when each action finishes. The control states and Pod table refresh while an action is active.
+## Tech stack
 
-## Read evidence and clean up
+Kubernetes (kind) · kubectl · PowerShell · Python · Flask · BusyBox (workload Pods)
 
-The **Experiment 3 Audit** separates the current UID-scoped run from saved runs. Inspect admission-time Pod YAML with **Inspect YAML**. The configured selector or affinity limits eligible nodes. The assigned node shows the scheduler's binding. In the raw event table, filter by first observed stage, node, workload, or reason, and choose either time direction. The timestamps come directly from Kubernetes and ties carry no inferred order. The separate workflow timeline records when the student ran each stage. Per-run raw API snapshots, generated JSON, admitted YAML and stage checkpoints are preserved alongside the CSVs.
+## Key design decisions
 
-Experiment 3 retains the existing internal `experiment-2` ownership label, cleanup selector, script name and archive folder. Purging resets the active stages and leaves the evidence available under **Saved**.
+- **Native scheduler only.** No custom scheduler or plugin — the point is to observe and record what the built-in scheduler does with PriorityClasses, including its own event messages as evidence.
+- **Separate order-test classes with `preemptionPolicy: Never`.** Queue preference and preemption are different mechanisms; mixing them in one experiment would make the result unreadable.
+- **Capacity-calibrated requests.** Experiment scripts size Pod CPU requests against the worker's actual allocatable CPU (8000m in the recorded run) so "Pending due to Insufficient cpu" is genuine, not staged.
+- **PASS requires evidence.** Verdicts come from scheduler events plus final Pod states, scoped to the run's Pod UIDs. Missing or ambiguous evidence is INCONCLUSIVE, not a pass.
+- **Dashboard runs a fixed script whitelist** and binds to localhost; it reads the cluster, it does not accept arbitrary commands.
 
-Requested CPU is the sum charged for bound, nonterminal Pods. **Free for requests = allocatable − requested.** The dashboard presents live usage separately when Metrics Server supplies samples. All evidence used by the scheduling tests comes from the Kubernetes API.
+## Limitations
 
-The three primary classes use `globalDefault: false` and `PreemptLowerPriority`. An unspecified Pod gets the cluster's global default class if one exists, or priority zero otherwise. The separate order-only classes use the same high and low values and `Never`, which isolates queue preference from victim selection. [Kubernetes Pod Priority and Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/)
+- Windows-only: orchestration is PowerShell (`scripts/*.ps1`, `run.bat`); the dashboard shells out to `powershell.exe`. No bash equivalents yet.
+- Workload Pods are BusyBox `sleep` containers — they hold resource requests but do no real work, so this measures scheduling decisions, not application behaviour under load.
+- kind nodes share one Docker Desktop VM, so node capacities overlap; numbers do not transfer to multi-machine clusters.
+- Scheduling latency in the exported CSVs is second-resolution (all zeros) — not usable as a latency metric.
+- No automated tests and no CI; verification is the recorded run evidence in `results/`.
+- Top-level CSVs in `results/` are exports from earlier runs on differently-named clusters; the per-run folders under `results/kind/` are the primary evidence.
 
-- **PASS** means the specific stage had all required evidence. **INCONCLUSIVE** means the controlled comparison or required evidence could not establish its result. **FAIL** means a command, staged prerequisite, expected state, or evidence collection failed.
-- New Pod and event CSVs, snapshots and outcome JSON go in `results/kind/<context>/<experiment>/<UTC-run-id>/`. The latest completed or failed run is dated in the dashboard. Manual snapshots are kept apart from verified experiment outcomes. Top-level CSVs and `screenshots/` contain earlier evidence.
-- **Export Audit CSV** downloads the latest eligible Pod CSV. Use `/api/export-csv?file=scheduling-order-results.csv`, `experiment-1-results.csv`, or `experiment-2-results.csv` for a particular experiment. Check run folders for the matching event CSV.
-- Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\cleanup.ps1` or click **Purge Workloads**. The script selects the project namespace and both ownership and experiment labels. Use `-ExperimentName experiment-1`, `scheduling-order`, or `experiment-2` to clear one stage.
+## More detail
 
-## Troubleshooting
-
-| Symptom | What to check |
-| --- | --- |
-| Docker or API unavailable | Start Docker Desktop with the WSL 2 Linux engine. Run `docker info` and `kind get clusters`. |
-| Wrong or stale context | Check both environment variables and `kubectl config get-contexts`. Use `kind export kubeconfig --name kind` if the kubeconfig is stale, then recheck the selected context before changing workloads. |
-| Namespace/classes missing | Run setup on the authorized context. |
-| Buttons blocked | Use **Purge Workloads** when changing stages. Release activates after both owned order contestants are genuinely Pending. |
-| Pod still Pending after release | Inspect the actual worker budget and scheduler events. Read the verdict rather than inferring order from a Pod start time. |
-| Image error or timeout | Describe the Pod and confirm Docker can pull `busybox:1.36`. |
-| Preemption inconclusive | Read the saved reason. Existing lower-priority workloads, unstable allocations or missing scheduler evidence can invalidate the comparison. |
-| Actual usage unavailable | The Metrics Server API is optional. Requests, placement and events still work. |
+- [Manual Demonstration](docs/manual-demonstration.md) — the same experiments step by step with kubectl
+- [Project Explanation](PROJECT-EXPLANATION.md) — concepts and walkthrough
+- [Requirement Traceability](docs/requirement-traceability.md) — requirement-by-requirement evidence map
